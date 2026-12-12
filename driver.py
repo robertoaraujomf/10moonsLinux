@@ -23,6 +23,7 @@ SOFTWARE.
 
 import argparse
 import logging
+import time
 from array import array
 from typing import Any
 
@@ -32,11 +33,26 @@ from evdev import AbsInfo, UInput, ecodes
 
 # NOTE: For evdev docs pls see <https://python-evdev.readthedocs.io/en/latest/>
 
-__version__ = "2.0.dev0"
+__version__ = "1.2.6"
 
 CONFIG_DEFAULT_PATH = "config-vin1060plus.yaml"
 LOGGING_FMT = "[%(asctime)s] [%(levelname).1s] [%(lineno)3s] %(message)s"
 LOGGING_DATEFMT = "%Y-%m-%d %H:%M:%S"
+
+# USB read timeout in milliseconds. The tablet streams reports continuously
+# while the pen is in range, so a timeout means the pen stopped sending (for
+# example while a side button is held, or the pen was lifted/left the range).
+# On timeout the touch is released so a stroke can never stay stuck on screen.
+USB_READ_TIMEOUT_MS = 200
+
+# The tablet can keep resending the last packet (same X/Y/pressure) after the
+# pen leaves the range, for example when a side button or an express key
+# changes. Such stale packets must never bring a finished stroke back to life.
+# If the pen fields do not change for this long, the touch is released anyway.
+# The shorter limit is used while a pen side button is held, because that is
+# the case in which the tablet may get stuck reporting contact.
+PEN_STALE_RELEASE_MS = 3000
+PEN_STALE_RELEASE_BUTTON_MS = 700
 
 
 def _parse_config(config_path: str) -> dict[str, Any]:
@@ -297,7 +313,21 @@ def main() -> None:
 
     # Parse actions
     actions_conf = config.get("actions", {})
-    pen_ecodes: dict[int, list[int]] = _parse_ecodes(actions_conf.get("pen_buttons", {}))
+    pen_config = config.get("pen", {})
+
+    # Pen side buttons are disabled by default. When disabled, their raw codes are
+    # ignored and they are not registered in the virtual pen, so pressing them
+    # generates no event for the system.
+    pen_buttons_enabled = bool(pen_config.get("enable_side_buttons", False))
+    if pen_buttons_enabled:
+        pen_ecodes: dict[int, list[int]] = _parse_ecodes(actions_conf.get("pen_buttons", {}))
+    else:
+        pen_ecodes = {}
+        if actions_conf.get("pen_buttons"):
+            logging.info("Pen side buttons are disabled. Ignoring 'pen_buttons' from config")
+        logging.info("Pen side buttons disabled: presses are ignored and will not affect drawing")
+
+    logging.debug(f"Pen side buttons enabled: {pen_buttons_enabled}")
     logging.debug(f"Pen ecodes: {pen_ecodes}")
     btn_ecodes: dict[int, list[int]] = _parse_ecodes(actions_conf.get("tablet_buttons", {}))
     logging.debug(f"Button ecodes: {btn_ecodes}")
@@ -311,8 +341,6 @@ def main() -> None:
         logging.error("Error preparing tablet USB device", exc_info=e)
         logging.info("TIP: Make sure that tablet is connect and you running this script as root")
         return
-
-    pen_config = config.get("pen", {})
 
     # Create virtual devices
     try:
@@ -334,27 +362,72 @@ def main() -> None:
     max_y = pen_config.get("max_y", 4095)
     pressure_in_min = pen_config.get("pressure_in_min", 2047)
     pressure_in_max = pen_config.get("pressure_in_max", 0)
+    # Absolute raw-pressure boundaries for contact. The pressure high byte
+    # (data[5]) is <= 5 while the tip is down (including with a side button)
+    # and >= 6 when the pen is hovering/far. Using the raw value directly is
+    # calibration independent and releases the stroke as soon as the pen is
+    # lifted, even in the "far" band around ~1540-1700.
+    pressure_touch_max = pen_config.get("pressure_touch_max", 1535)
+    pressure_release_min = pen_config.get("pressure_release_min", 1536)
     pressure_out_min = pen_config.get("pressure_out_min", 0)
     pressure_out_max = pen_config.get("pressure_out_max", 2047)
-    pressure_threshold_press = pen_config.get("pressure_threshold_press", 300)
-    pressure_threshold_release = pen_config.get("pressure_threshold_release", 200)
+    logging.debug(
+        f"Contact pressure: touch <= {pressure_touch_max}, release >= {pressure_release_min}"
+    )
 
     # Loop variables
     touch = False
     btn_pen_key_last = None
     btn_tablet_key_last = None
+    pen_btn_raw_last = None
+    # Last reported (X, Y, pressure) tuple and when it last changed. Used to
+    # detect stale packets that repeat the last contact after the pen is gone.
+    pen_fields_last: tuple[int, int, int] | None = None
+    pen_fields_changed_at = 0.0
+    # When set, packets with exactly these pen fields must never start a new
+    # touch. This prevents a stale repeated packet from reviving a stroke that
+    # was already released (by timeout or by the stale limit).
+    stale_fields: tuple[int, int, int] | None = None
+
+    def _release_touch() -> None:
+        """Releases stylus contact (BTN_TOUCH) if it's currently pressed"""
+        nonlocal touch, stale_fields
+        if not touch:
+            return
+        logging.debug("Releasing stylus touch")
+        for ecode_ in pen_touch_ecodes.get("up", []):
+            virtual_pen.write(ecodes.EV_KEY, ecode_, 0)
+        virtual_pen.write(ecodes.EV_ABS, ecodes.ABS_PRESSURE, 0)
+        virtual_pen.syn()
+        touch = False
+        # Remember the fields we released at, so a stale repeat cannot re-touch.
+        if pen_fields_last is not None:
+            stale_fields = pen_fields_last
 
     # Main loop
     logging.info("Entering main loop. Press CTRL+C to stop driver and exit")
     while True:
         try:
-            # Read data from tablet
-            data = dev.read(endpoint.bEndpointAddress, endpoint.wMaxPacketSize)  # pyright: ignore
+            # Read data from tablet. The timeout is essential: if the tablet
+            # stops streaming (e.g. while a pen side button is held), we must
+            # not block forever with a touch still active.
+            data = dev.read(
+                endpoint.bEndpointAddress,
+                endpoint.wMaxPacketSize,
+                timeout=USB_READ_TIMEOUT_MS,  # pyright: ignore
+            )
             logging.debug(f"[RAW] USB data: {data}")
 
             # Check type (just in case)
             if not isinstance(data, array):
                 raise Exception("USB data type is not array.array")
+
+            # Raw pen-button byte (only used to emit events when side buttons
+            # are explicitly enabled; it never blocks drawing).
+            pen_btn_raw = data[9]
+            if pen_btn_raw != pen_btn_raw_last:
+                logging.debug(f"[RAW] Pen button changed: {pen_btn_raw_last} -> {pen_btn_raw}")
+                pen_btn_raw_last = pen_btn_raw
 
             # Parse tablet key
             # TODO: Properly understand tablet key, because it's obviously not a big int type
@@ -373,54 +446,82 @@ def main() -> None:
                 _write_ecode(virtual_btn, btn_ecodes.get(key_raw, []))
                 btn_tablet_key_last = key_raw
 
-            # Parse action
-            pen_action = data[5]
-            logging.debug(f"[RAW] pen action: {pen_action}")
-            if pen_action not in [3, 4, 5, 6]:
-                logging.debug("Ignoring this pen action")
-                continue
-
-            # Parse raw position and pressure
-            x = int.from_bytes(data[3:5] if swap_axes else data[1:3], byteorder="big")
-            y = int.from_bytes(data[1:3] if swap_axes else data[3:5], byteorder="big")
+            # Parse raw position and pressure. NOTE: data[5] is NOT an action
+            # code, it is the high byte of the 16-bit pressure value. The
+            # contact is therefore derived from the pressure force below.
+            x_raw = int.from_bytes(data[3:5] if swap_axes else data[1:3], byteorder="big")
+            y_raw = int.from_bytes(data[1:3] if swap_axes else data[3:5], byteorder="big")
             pressure_raw = int.from_bytes(data[5:7], byteorder="big")
-            logging.debug(f"[RAW] X: {x}, Y: {y}, swapped: {'true' if swap_axes else 'false'}")
-            logging.debug(f"[RAW] Pressure: {pressure_raw}")
+            logging.debug(f"[RAW] X: {x_raw}, Y: {y_raw}, pressure: {pressure_raw}")
 
-            # Parse pen button
-            pen_btn_raw = data[9]
-            logging.debug(f"[RAW] Pen button: {pen_btn_raw}")
+            # Stale packet tracking. The tablet may keep resending the last
+            # packet (same X/Y/pressure) after the pen is lifted, especially
+            # when a side button or express key changes. Such a repeat must not
+            # keep (or revive) a stroke.
+            now = time.monotonic()
+            pen_fields = (x_raw, y_raw, pressure_raw)
+            if stale_fields is not None and pen_fields != stale_fields:
+                stale_fields = None
+            if pen_fields != pen_fields_last:
+                pen_fields_last = pen_fields
+                pen_fields_changed_at = now
+
+            button_held = pen_btn_raw in (4, 6)
+            stale_limit_ms = PEN_STALE_RELEASE_BUTTON_MS if button_held else PEN_STALE_RELEASE_MS
+            if touch and (now - pen_fields_changed_at) * 1000.0 > stale_limit_ms:
+                logging.debug(
+                    f"Pen fields unchanged for more than {stale_limit_ms} ms "
+                    f"(button held: {button_held}); releasing touch"
+                )
+                _release_touch()
+
+            # Contact is determined by the absolute raw pressure, whose high
+            # byte (data[5]) is <= 5 while touching (also with a side button)
+            # and >= 6 when hovering/far. This releases the stroke on lift even
+            # in the far band (~1540-1700) that older thresholds missed, and it
+            # keeps the stroke while a side button raises the pressure into the
+            # 1280-1482 range. Small hysteresis between the two boundaries
+            # prevents blinking from pressure noise.
+            if touch:
+                contact = pressure_raw < pressure_release_min
+            else:
+                contact = pressure_raw <= pressure_touch_max
+            if stale_fields is not None and pen_fields == stale_fields:
+                contact = False
+            logging.debug(
+                f"[RAW] pressure: {pressure_raw}, touch_max: {pressure_touch_max}, "
+                f"release_min: {pressure_release_min}, contact: {contact}, "
+                f"stale: {pen_fields == stale_fields}"
+            )
 
             # Check position
-            if x <= min_x or x >= max_x or y <= min_y or y >= max_y:
+            if x_raw <= min_x or x_raw >= max_x or y_raw <= min_y or y_raw >= max_y:
                 logging.debug("Position is outside allowed range. Ignoring")
+                _release_touch()
                 continue
 
             # Invert axes
-            if invert_x:
-                x = max_x - x
-            if invert_y:
-                y = max_y - y
+            x = max_x - x_raw if invert_x else x_raw
+            y = max_y - y_raw if invert_y else y_raw
 
-            # Calculate and clamp pressure
-            pressure = pressure_raw - pressure_in_min
-            pressure *= pressure_out_max - pressure_out_min
-            pressure /= pressure_in_max - pressure_in_min
-            pressure += pressure_out_min
-            pressure = int(max(pressure_out_min, min(pressure, pressure_out_max)))
+            # Map raw pressure to the configured output range. While hovering
+            # report zero pressure so no application keeps a stroke alive.
+            if contact:
+                pressure = pressure_raw - pressure_in_min
+                pressure *= pressure_out_max - pressure_out_min
+                pressure /= pressure_in_max - pressure_in_min
+                pressure += pressure_out_min
+                pressure = int(max(pressure_out_min, min(pressure, pressure_out_max)))
+            else:
+                pressure = 0
 
-            # Check thresholds
-            if not touch and pressure > pressure_threshold_press:
-                touch = True
-            elif touch and pressure < pressure_threshold_release:
-                touch = False
+            logging.debug(f"[OUT] X: {x}, Y: {y}, pressure: {pressure}, touch: {contact}")
 
-            logging.debug(f"[OUT] X: {x}, Y: {y}, pressure: {pressure}, touch: {touch}")
-
-            # Write touch
-            for ecode_ in pen_touch_ecodes.get("down" if touch else "up", []):
-                virtual_pen.write(ecodes.EV_KEY, ecode_, 1 if touch else 0)
-            virtual_pen.syn()
+            # Emit the touch transition only when it changes
+            if contact != touch:
+                for ecode_ in pen_touch_ecodes.get("down" if contact else "up", []):
+                    virtual_pen.write(ecodes.EV_KEY, ecode_, 1 if contact else 0)
+                touch = contact
 
             # Write position and pressure
             virtual_pen.write(ecodes.EV_ABS, ecodes.ABS_X, x)
@@ -428,22 +529,27 @@ def main() -> None:
             virtual_pen.write(ecodes.EV_ABS, ecodes.ABS_PRESSURE, pressure)
             virtual_pen.syn()
 
-            # Pen button released
-            if btn_pen_key_last is not None and pen_btn_raw != btn_pen_key_last:
-                logging.debug("Pen button released")
-                _write_ecode(virtual_pen, pen_ecodes.get(btn_pen_key_last, []), press=False)
-                btn_pen_key_last = None
+            # Pen side buttons are ignored when disabled
+            if pen_buttons_enabled:
+                # Pen button released
+                if btn_pen_key_last is not None and pen_btn_raw != btn_pen_key_last:
+                    logging.debug("Pen button released")
+                    _write_ecode(virtual_pen, pen_ecodes.get(btn_pen_key_last, []), press=False)
+                    btn_pen_key_last = None
 
-            # Pen button pressed
-            if btn_pen_key_last is None and pen_btn_raw in pen_ecodes:
-                logging.debug("Pen button pressed")
-                _write_ecode(virtual_pen, pen_ecodes.get(pen_btn_raw, []))
-                btn_pen_key_last = pen_btn_raw
+                # Pen button pressed
+                if btn_pen_key_last is None and pen_btn_raw in pen_ecodes:
+                    logging.debug(f"Pen button pressed (raw {pen_btn_raw})")
+                    _write_ecode(virtual_pen, pen_ecodes.get(pen_btn_raw, []))
+                    btn_pen_key_last = pen_btn_raw
 
         # USB error
         except usb.core.USBError as e:
-            # Just timed out. Ignoring it
-            if e.args[0] == 110:
+            # Timed out: no report arrived. The tablet stops streaming while a
+            # pen side button is held or after the pen leaves the range, so
+            # release the touch to avoid a stroke that stays stuck forever.
+            if e.errno == 110 or (e.args and e.args[0] == 110):  # type: ignore
+                _release_touch()
                 continue
 
             # Disconnected or other error
@@ -470,7 +576,7 @@ def main() -> None:
                 virtual_pen.write(ecodes.EV_KEY, ecode_, 0)
             virtual_pen.syn()
         if btn_pen_key_last is not None:
-            _write_ecode(virtual_pen, btn_ecodes.get(btn_pen_key_last, []), press=False)
+            _write_ecode(virtual_pen, pen_ecodes.get(btn_pen_key_last, []), press=False)
         if btn_tablet_key_last is not None:
             _write_ecode(virtual_btn, btn_ecodes.get(btn_tablet_key_last, []), press=False)
     except Exception as e:

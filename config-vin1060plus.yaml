@@ -29,12 +29,23 @@ pen:
     resolution_x: 1
     resolution_y: 1
 
-    # Use debug mode to determine these values
-    # NOTE: these values are usually inverted as in example below (higher value -> lower pressure)
-    # pressure_in_min - pressure without touching tablet surface (hovering pressure)
-    # pressure_in_max - maximum possible pressure you can get
+    # Escala da pressão (o valor bruto alto = pouca pressão, baixo = muita).
+    # pressure_in_min é o valor bruto com a caneta pairando (repouso) e
+    # pressure_in_max o valor com a ponta encostada com força máxima.
     pressure_in_min: 1740
     pressure_in_max: 890
+
+    # Limites ABSOLUTOS de pressão bruta para decidir o toque.
+    # O byte alto da pressão (data[5]) é <= 5 com a ponta encostada (inclusive
+    # com botão lateral pressionado) e >= 6 quando a caneta está pairando/fora.
+    # Usar o valor bruto direto não depende da calibração e encerra o traço
+    # assim que a caneta é levantada, mesmo na faixa "longe" (~1540-1700) que
+    # os limiares antigos deixavam presa.
+    #   pressure_touch_max   -> valor bruto <= isto INICIA o toque
+    #   pressure_release_min -> valor bruto >= isto SOLTA o toque
+    # A pequena histerese entre os dois evita piscar por ruído.
+    pressure_touch_max: 1535
+    pressure_release_min: 1536
 
     # Values above will be converted to this range below using formula:
     # out = (in - in_min) * (out_max - out_min) / (in_max - in_min) + out_min
@@ -42,14 +53,15 @@ pen:
     pressure_out_min: 0
     pressure_out_max: 2047
 
-    # If converted (output) pressure is higher that the value below it's considered as touch
-    pressure_threshold_press: 300
-
-    # If converted (output) pressure is lower that the value below it's considered as touch release
-    pressure_threshold_release: 200
-
     # Same as for resolution_x and resolution_y. Will be just reported. But you can calculate this if you want so
     resolution_pressure: 1
+
+    # Botões laterais da caneta (1º = BTN_STYLUS, 2º = BTN_STYLUS2)
+    # false = bloqueia totalmente os botões: nenhum clique/atalho é enviado.
+    # O toque é liberado pela pressão (e por timeout/duplicata quando a mesa
+    # para ou repete relatórios), então pressionar um botão nunca prende o traço.
+    # Para reativar os botões, defina como true e configure "pen_buttons" em actions.
+    enable_side_buttons: false
 
 # Stylus and tablet buttons actions
 actions:
@@ -63,7 +75,7 @@ actions:
 
     # Buttons on stylus in <button code> - <action name> format
     # Desabilitados por padrão (os botões da caneta atrapalham desenho/escrita).
-    # Para reativar, descomente as linhas abaixo.
+    # Para reativar: defina enable_side_buttons: true em "pen" e descomente as linhas abaixo.
     #pen_buttons:
     #    # See "Pen button: ..." in debug mode to view codes of pressed buttons
     #    # To get available action, type command below in terminal

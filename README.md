@@ -24,7 +24,7 @@ This repository is a driver that provides basic functionality for VINSA 1060plus
 - No `10moons-tools` needed
 - X / Y positioning with limiting
 - Pressure sensitivity and calibration (**no linearity correction yet**)
-- Configurable touch thresholds
+- Touch detection based on pen pressure force (no stuck strokes)
 - Debug mode
 - Configurable evdev's UInput actions:
   - Pen (stylus) buttons
@@ -66,9 +66,13 @@ sudo venv/bin/python driver.py -d
 3. Stop driver by pressing `CTRL` + `C`
 4. Put these values into `pressure_in_min` and `pressure_in_max` inside config file
 5. Start driver again in debug mode
-6. Determine pressure at which you want touch / release to be registered using value from `[OUT] X: ..., Y: ..., pressure: <-`
+6. The touch/release is decided by the **absolute raw pressure**:
+   `pressure_touch_max` (default `1535`) starts a touch and
+   `pressure_release_min` (default `1536`) releases it. The pressure high byte
+   is `<= 5` while the tip is down and `>= 6` when the pen is lifted, so lifting
+   always ends the stroke even with a side button held. The byte that looked
+   like an "action code" is just the pressure high byte.
 7. Stop driver by pressing `CTRL` + `C`
-8. Edit `pressure_threshold_press` and `pressure_threshold_release` in config file if needed
 
 ### 6. Start driver in normal mode
 
@@ -129,6 +133,21 @@ python -c "from evdev import ecodes; print([x for x in dir(ecodes) if 'KEY' in x
 ```
 
 `config-vin1060plus.yml` also contains a BTN code list (`pen_buttons` variable) that allows the user to edit the 2 buttons found on passive stylus pen.
+
+> **Nota:** os dois botões laterais da caneta vêm **desativados por padrão**
+> (`enable_side_buttons: false` em `pen`). Nesse modo o driver ignora
+> completamente os botões: não envia clique ou atalho ao sistema.
+>
+> O toque/desenho é decidido pela **pressão bruta absoluta**: o byte alto da
+> pressão é `<= 5` com a ponta encostada (mesmo com botão lateral pressionado)
+> e `>= 6` quando a caneta é levantada. Assim o traço termina sempre que a
+> caneta sobe, e um botão pressionado não interrompe nem prende o desenho.
+> A leitura USB também tem timeout e o driver descarta pacotes repetidos
+> (mesma posição/pressão): se a mesa parar de enviar ou ficar repetindo o
+> último contato, o toque é liberado automaticamente.
+>
+> Para reativar os botões, defina `enable_side_buttons: true` e configure
+> `pen_buttons` em `actions`.
 
 To list all the possible Mouse/Stylus BTN codes you may run:
 
